@@ -1,0 +1,1782 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core helper primitives
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isEmailVerified() && request.auth.token.email == 'prajwalnayaksn@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin();
+    }
+
+    function hasUserDoc(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid));
+    }
+
+    function userDoc(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data;
+    }
+
+    function isNotSuspended() {
+      return isEmailVerified() &&
+        hasUserDoc(request.auth.uid) &&
+        userDoc(request.auth.uid).verificationStatus != 'SUSPENDED' &&
+        userDoc(request.auth.uid).verificationStatus != 'REJECTED';
+    }
+
+    function isAuthorisedPoster() {
+      return isAdmin() || (
+        isNotSuspended() &&
+        (
+          userDoc(request.auth.uid).role == 'athlete' ||
+          (userDoc(request.auth.uid).role in ['scout', 'organiser'] &&
+           userDoc(request.auth.uid).verificationStatus == 'APPROVED')
+        )
+      );
+    }
+
+    function isApprovedScout() {
+      return isNotSuspended() &&
+        userDoc(request.auth.uid).role == 'scout' &&
+        userDoc(request.auth.uid).verificationStatus == 'APPROVED';
+    }
+
+    function isOrganiser() {
+      return isNotSuspended() &&
+        userDoc(request.auth.uid).role == 'organiser';
+    }
+
+    function isOrganiserAccount() {
+      return isSignedIn() &&
+        hasUserDoc(request.auth.uid) &&
+        userDoc(request.auth.uid).role == 'organiser' &&
+        userDoc(request.auth.uid).verificationStatus != 'SUSPENDED' &&
+        userDoc(request.auth.uid).verificationStatus != 'REJECTED' &&
+        (
+          !exists(/databases/$(database)/documents/organiserProfiles/$(request.auth.uid)) ||
+          (
+            get(/databases/$(database)/documents/organiserProfiles/$(request.auth.uid)).data.verificationStatus != 'SUSPENDED' &&
+            get(/databases/$(database)/documents/organiserProfiles/$(request.auth.uid)).data.verificationStatus != 'REJECTED'
+          )
+        );
+    }
+
+    function isPaidOrganiserApproved() {
+      return isOrganiserAccount() &&
+        userDoc(request.auth.uid).verificationStatus == 'APPROVED' &&
+        userDoc(request.auth.uid).canPublishPaidEvents == true;
+    }
+
+    // Entity validation helpers
+    function isValidUserAccount(data) {
+      return data.keys().hasAll(['uid', 'role', 'verificationStatus', 'canPublishPaidEvents', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'role', 'verificationStatus', 'verified', 'canPublishPaidEvents', 'authMethod',
+          'displayName', 'sport', 'city', 'state', 'ageGroup', 'isMinor',
+          'guardianConsentVerified',
+          'scoutingExpertise', 'achievements', 'certifications', 'geographicalCoverage',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.role in ['athlete', 'scout', 'organiser', 'admin'] &&
+        data.verificationStatus in ['ACTIVE', 'PENDING_VERIFICATION', 'UNDER_REVIEW', 'ADDITIONAL_INFO_REQUIRED', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+        (!('verified' in data) || data.verified is bool) &&
+        data.canPublishPaidEvents is bool &&
+        (!('authMethod' in data) || (data.authMethod in ['google', 'email_password'])) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80 &&
+        (!('sport' in data) || (data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40)) &&
+        (!('city' in data) || (data.city is string && data.city.size() >= 2 && data.city.size() <= 60)) &&
+        (!('state' in data) || (data.state is string && data.state.size() >= 2 && data.state.size() <= 60)) &&
+        (!('ageGroup' in data) || (data.ageGroup in ['U-16', 'U-19', 'U-23', 'Senior'])) &&
+        (!('isMinor' in data) || data.isMinor is bool) &&
+        (!('guardianConsentVerified' in data) || data.guardianConsentVerified is bool) &&
+        (!('scoutingExpertise' in data) || (data.scoutingExpertise is list && data.scoutingExpertise.size() <= 20)) &&
+        (!('achievements' in data) || (data.achievements is list && data.achievements.size() <= 20)) &&
+        (!('certifications' in data) || (data.certifications is list && data.certifications.size() <= 20)) &&
+        (!('geographicalCoverage' in data) || (
+          (data.geographicalCoverage is list && data.geographicalCoverage.size() <= 20) ||
+          (data.geographicalCoverage is string && data.geographicalCoverage.size() <= 200)
+        )) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'phone', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'phone', 'phoneVerified', 'authMethod', 'registrationDate',
+          'dateOfBirth', 'gender', 'playingPosition', 'district', 'athleteCategory',
+          'organisationName', 'organiserCategory', 'designation', 'scoutingExpertiseJson',
+          'scoutingExpertise', 'achievements', 'certifications',
+          'geographicalCoverage', 'authorisationLetterRef', 'supportingCredentials',
+          'applicantPhotoUrl', 'experienceSummary', 'verificationPath',
+          'identityDocRef', 'professionalEvidence', 'organisationProof',
+          'guardianName', 'guardianContact', 'guardianConsentGiven',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24 &&
+        (!('phoneVerified' in data) || data.phoneVerified is bool) &&
+        (!('authMethod' in data) || (data.authMethod in ['google', 'email_password'])) &&
+        (!('registrationDate' in data) || (data.registrationDate is string && data.registrationDate.size() <= 40)) &&
+        (!('dateOfBirth' in data) || (data.dateOfBirth is string && data.dateOfBirth.size() <= 20)) &&
+        (!('gender' in data) || (data.gender in ['Male', 'Female', 'Prefer not to say'])) &&
+        (!('playingPosition' in data) || (data.playingPosition is string && data.playingPosition.size() <= 120)) &&
+        (!('district' in data) || (data.district is string && data.district.size() <= 80)) &&
+        (!('athleteCategory' in data) || (data.athleteCategory is string && data.athleteCategory.size() <= 40)) &&
+        (!('organisationName' in data) || (data.organisationName is string && data.organisationName.size() <= 120)) &&
+        (!('organiserCategory' in data) || (data.organiserCategory is string && data.organiserCategory.size() <= 60)) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 120)) &&
+        (!('scoutingExpertiseJson' in data) || (data.scoutingExpertiseJson is string && data.scoutingExpertiseJson.size() <= 1000)) &&
+        (!('scoutingExpertise' in data) || (data.scoutingExpertise is list && data.scoutingExpertise.size() <= 20)) &&
+        (!('achievements' in data) || (data.achievements is list && data.achievements.size() <= 20)) &&
+        (!('certifications' in data) || (data.certifications is list && data.certifications.size() <= 20)) &&
+        (!('geographicalCoverage' in data) || (
+          (data.geographicalCoverage is string && data.geographicalCoverage.size() <= 200) ||
+          (data.geographicalCoverage is list && data.geographicalCoverage.size() <= 20)
+        )) &&
+        (!('authorisationLetterRef' in data) || (data.authorisationLetterRef is string && data.authorisationLetterRef.size() <= 200)) &&
+        (!('supportingCredentials' in data) || (data.supportingCredentials is string && data.supportingCredentials.size() <= 400)) &&
+        (!('applicantPhotoUrl' in data) || (data.applicantPhotoUrl is string && data.applicantPhotoUrl.size() <= 180000)) &&
+        (!('experienceSummary' in data) || (data.experienceSummary is string && data.experienceSummary.size() <= 500)) &&
+        (!('verificationPath' in data) || (data.verificationPath in ['independent', 'organisation'])) &&
+        (!('identityDocRef' in data) || (data.identityDocRef is string && data.identityDocRef.size() <= 200)) &&
+        (!('professionalEvidence' in data) || (data.professionalEvidence is string && data.professionalEvidence.size() <= 400)) &&
+        (!('organisationProof' in data) || (data.organisationProof is string && data.organisationProof.size() <= 400)) &&
+        (!('guardianName' in data) || (data.guardianName is string && data.guardianName.size() <= 80)) &&
+        (!('guardianContact' in data) || (data.guardianContact is string && data.guardianContact.size() <= 40)) &&
+        (!('guardianConsentGiven' in data) || data.guardianConsentGiven is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data) {
+      return data.keys().hasAll(['uid', 'theme', 'settingsJson', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'theme', 'language', 'settingsJson', 'sessionsInvalidatedAfter', 'deletionRequestedAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.theme in ['light', 'dark', 'system'] &&
+        (!('language' in data) || (data.language is string && data.language.size() <= 40)) &&
+        data.settingsJson is string && data.settingsJson.size() >= 2 && data.settingsJson.size() <= 8000 &&
+        (!('sessionsInvalidatedAfter' in data) || (data.sessionsInvalidatedAfter is string && data.sessionsInvalidatedAfter.size() <= 40)) &&
+        (!('deletionRequestedAt' in data) || (data.deletionRequestedAt is string && data.deletionRequestedAt.size() <= 40)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedEventRecord(data) {
+      return data.keys().hasAll(['uid', 'eventId', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'eventId', 'createdAt']) &&
+        isValidId(data.uid) &&
+        isValidId(data.eventId) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.grantedAt is timestamp;
+    }
+
+    function isValidPhoneRegistryRecord(data) {
+      return data.keys().hasAll(['uid', 'phoneHash', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'phoneHash', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.phoneHash is string && data.phoneHash.matches('^[a-f0-9]{64}$') &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAthleteIdentity(data) {
+      return data.keys().hasAll(['uid', 'name', 'sport', 'city', 'state', 'restrictedDiscovery', 'verified', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'sport', 'category', 'discipline', 'playingPosition', 'gender',
+          'authMethod', 'phoneVerified', 'emailVerified', 'city', 'state',
+          'age', 'ageGroup', 'dateOfBirth', 'isMinor', 'guardianConsentApproved', 'privacyTier',
+          'photoUrl', 'club', 'clubId', 'availability', 'personalBest', 'bio',
+          'competitionHistoryJson', 'performanceVideosJson',
+          'verified', 'restrictedDiscovery', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 40)) &&
+        (!('discipline' in data) || (data.discipline is string && data.discipline.size() <= 100)) &&
+        (!('playingPosition' in data) || (data.playingPosition is string && data.playingPosition.size() <= 120)) &&
+        (!('gender' in data) || (data.gender in ['Male', 'Female', 'Prefer not to say'])) &&
+        (!('authMethod' in data) || (data.authMethod in ['google', 'email_password'])) &&
+        (!('phoneVerified' in data) || data.phoneVerified is bool) &&
+        (!('emailVerified' in data) || data.emailVerified is bool) &&
+        data.city is string && data.city.size() >= 2 && data.city.size() <= 60 &&
+        data.state is string && data.state.size() >= 2 && data.state.size() <= 60 &&
+        (!('age' in data) || (data.age is number && data.age >= 5 && data.age <= 95)) &&
+        (!('ageGroup' in data) || (data.ageGroup in ['U-16', 'U-19', 'U-23', 'Senior'])) &&
+        (!('dateOfBirth' in data) || (data.dateOfBirth is string && data.dateOfBirth.size() <= 20)) &&
+        (!('isMinor' in data) || data.isMinor is bool) &&
+        (!('guardianConsentApproved' in data) || data.guardianConsentApproved is bool) &&
+        (!('privacyTier' in data) || (data.privacyTier in ['Verified Scouts Only', 'Public Athlete ID', 'Private'])) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 180000)) &&
+        (!('club' in data) || (data.club is string && data.club.size() <= 100)) &&
+        (!('clubId' in data) || (data.clubId is string && data.clubId.size() <= 128)) &&
+        (!('availability' in data) || (data.availability in ['Open for Trials', 'In Season', 'National Camp'])) &&
+        (!('personalBest' in data) || (data.personalBest is string && data.personalBest.size() <= 60)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 500)) &&
+        (!('competitionHistoryJson' in data) || (data.competitionHistoryJson is string && data.competitionHistoryJson.size() <= 12000)) &&
+        (!('performanceVideosJson' in data) || (data.performanceVideosJson is string && data.performanceVideosJson.size() <= 8000)) &&
+        data.verified is bool &&
+        data.restrictedDiscovery is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScoutProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'verificationPath', 'sportSpecialisation', 'city', 'state', 'verificationStatus', 'verifiedBadge', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'verificationPath', 'sportSpecialisation',
+          'scoutingExpertiseJson', 'scoutingExpertise', 'achievements', 'certifications',
+          'designation', 'geographicalCoverage', 'photoUrl',
+          'city', 'state', 'organisationName', 'verificationStatus',
+          'verifiedBadge', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80 &&
+        data.verificationPath in ['independent', 'organisation'] &&
+        data.sportSpecialisation is string && data.sportSpecialisation.size() >= 2 && data.sportSpecialisation.size() <= 40 &&
+        (!('scoutingExpertiseJson' in data) || (data.scoutingExpertiseJson is string && data.scoutingExpertiseJson.size() <= 1000)) &&
+        (!('scoutingExpertise' in data) || (data.scoutingExpertise is list && data.scoutingExpertise.size() <= 20)) &&
+        (!('achievements' in data) || (data.achievements is list && data.achievements.size() <= 20)) &&
+        (!('certifications' in data) || (data.certifications is list && data.certifications.size() <= 20)) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 120)) &&
+        (!('geographicalCoverage' in data) || (
+          (data.geographicalCoverage is string && data.geographicalCoverage.size() <= 200) ||
+          (data.geographicalCoverage is list && data.geographicalCoverage.size() <= 20)
+        )) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 180000)) &&
+        data.city is string && data.city.size() >= 2 && data.city.size() <= 60 &&
+        data.state is string && data.state.size() >= 2 && data.state.size() <= 60 &&
+        (!('organisationName' in data) || (data.organisationName is string && data.organisationName.size() <= 120)) &&
+        data.verificationStatus in ['PENDING_VERIFICATION', 'UNDER_REVIEW', 'ADDITIONAL_INFO_REQUIRED', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+        data.verifiedBadge is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidZeroStorageVerificationReport(data) {
+      return data.keys().hasAll([
+          'subjectUid', 'applicantName', 'applicantRole', 'status',
+          'extractedDetails', 'consistencyChecks', 'suspiciousFlags',
+          'submittedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'subjectUid', 'applicantName', 'applicantRole', 'status',
+          'verificationPath', 'sportSpecialisation', 'organisationName',
+          'location', 'designation', 'identityDocRef', 'authorisationLetterRef',
+          'scoutingExpertise', 'achievements', 'certifications', 'geographicalCoverage',
+          'supportingCredentials', 'experienceSummary', 'professionalEvidence',
+          'extractedDetails', 'consistencyChecks', 'suspiciousFlags',
+          'zeroStorageConfirmed', 'rawFileBytesStored',
+          'adminDecisionNote', 'reviewedByUid', 'reviewedAt',
+          'submittedAt', 'updatedAt'
+        ]) &&
+        isValidId(data.subjectUid) &&
+        data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 100 &&
+        data.applicantRole in ['athlete', 'scout'] &&
+        data.status in [
+          'READY_FOR_ADMIN_CHECK', 'FLAGGED_FOR_ADMIN_REVIEW',
+          'pending', 'UNDER_REVIEW', 'ADDITIONAL_INFO_REQUIRED',
+          'APPROVED', 'REJECTED'
+        ] &&
+        (!('verificationPath' in data) || data.verificationPath in ['independent', 'organisation']) &&
+        (!('sportSpecialisation' in data) || (data.sportSpecialisation is string && data.sportSpecialisation.size() <= 60)) &&
+        (!('organisationName' in data) || (data.organisationName is string && data.organisationName.size() <= 140)) &&
+        (!('location' in data) || (data.location is string && data.location.size() <= 140)) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 120)) &&
+        (!('identityDocRef' in data) || (data.identityDocRef is string && data.identityDocRef.size() <= 200)) &&
+        (!('authorisationLetterRef' in data) || (data.authorisationLetterRef is string && data.authorisationLetterRef.size() <= 200)) &&
+        (!('scoutingExpertise' in data) || (data.scoutingExpertise is list && data.scoutingExpertise.size() <= 20)) &&
+        (!('achievements' in data) || (data.achievements is list && data.achievements.size() <= 20)) &&
+        (!('certifications' in data) || (data.certifications is list && data.certifications.size() <= 20)) &&
+        (!('geographicalCoverage' in data) || (
+          (data.geographicalCoverage is list && data.geographicalCoverage.size() <= 20) ||
+          (data.geographicalCoverage is string && data.geographicalCoverage.size() <= 200)
+        )) &&
+        (!('supportingCredentials' in data) || (data.supportingCredentials is string && data.supportingCredentials.size() <= 400)) &&
+        (!('experienceSummary' in data) || (data.experienceSummary is string && data.experienceSummary.size() <= 600)) &&
+        (!('professionalEvidence' in data) || (data.professionalEvidence is string && data.professionalEvidence.size() <= 600)) &&
+        data.extractedDetails is map &&
+        data.consistencyChecks is list && data.consistencyChecks.size() <= 16 &&
+        data.suspiciousFlags is list && data.suspiciousFlags.size() <= 16 &&
+        (!('zeroStorageConfirmed' in data) || data.zeroStorageConfirmed == true) &&
+        (!('rawFileBytesStored' in data) || data.rawFileBytesStored == 0) &&
+        (!('adminDecisionNote' in data) || (data.adminDecisionNote is string && data.adminDecisionNote.size() <= 500)) &&
+        (!('reviewedByUid' in data) || isValidId(data.reviewedByUid)) &&
+        (!('reviewedAt' in data) || data.reviewedAt is timestamp) &&
+        data.submittedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrganiserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'city', 'state', 'verificationStatus', 'canPublishPaidEvents', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'organisationName', 'organiserCategory',
+          'city', 'state', 'verificationStatus', 'canPublishPaidEvents',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80 &&
+        (!('organisationName' in data) || (data.organisationName is string && data.organisationName.size() <= 120)) &&
+        (!('organiserCategory' in data) || (data.organiserCategory is string && data.organiserCategory.size() <= 60)) &&
+        data.city is string && data.city.size() >= 2 && data.city.size() <= 60 &&
+        data.state is string && data.state.size() >= 2 && data.state.size() <= 60 &&
+        data.verificationStatus in ['PENDING_VERIFICATION', 'UNDER_REVIEW', 'ADDITIONAL_INFO_REQUIRED', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+        data.canPublishPaidEvents is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPerformanceLog(data) {
+      return data.keys().hasAll(['uid', 'label', 'value', 'unit', 'eventNote', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'label', 'value', 'unit', 'eventNote', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 24 &&
+        data.value is number &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 16 &&
+        data.eventNote is string && data.eventNote.size() >= 1 && data.eventNote.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTrainingSessionLog(data) {
+      return data.keys().hasAll(['uid', 'sessionTitle', 'focusArea', 'durationMinutes', 'intensity', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'sessionTitle', 'focusArea', 'durationMinutes', 'intensity', 'notes', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.sessionTitle is string && data.sessionTitle.size() >= 2 && data.sessionTitle.size() <= 100 &&
+        data.focusArea is string && data.focusArea.size() >= 2 && data.focusArea.size() <= 60 &&
+        data.durationMinutes is number && data.durationMinutes > 0 && data.durationMinutes <= 600 &&
+        data.intensity in ['Recovery', 'Moderate', 'High', 'Peak Trial'] &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAchievementRecord(data) {
+      return data.keys().hasAll(['uid', 'title', 'sport', 'level', 'medal', 'venue', 'verification', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'title', 'sport', 'level', 'medal', 'venue', 'verification', 'certificateCode', 'certificateAttachmentRef', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        data.level in ['District', 'State', 'National', 'International'] &&
+        data.medal in ['Gold', 'Silver', 'Bronze', 'Finalist', 'MVP'] &&
+        data.venue is string && data.venue.size() >= 2 && data.venue.size() <= 120 &&
+        data.verification in ['AI-Verified', 'Federation Official', 'Pending Review'] &&
+        (!('certificateCode' in data) || (data.certificateCode is string && data.certificateCode.size() <= 40)) &&
+        (!('certificateAttachmentRef' in data) || (data.certificateAttachmentRef is string && data.certificateAttachmentRef.size() <= 240)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSportsEvent(data) {
+      return data.keys().hasAll([
+          'organiserUid', 'organiserName', 'title', 'sport', 'level',
+          'dateRange', 'location', 'state', 'entryFee', 'isPaid',
+          'packageTier', 'packagePriceInr', 'paymentStatus', 'moderationStatus',
+          'isFeatured', 'isSponsored', 'totalSpots', 'spotsLeft', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'organiserUid', 'organiserName', 'organiserRole', 'title', 'sport', 'discipline',
+          'eventType', 'eventFormat', 'level', 'ageGroup', 'minAge', 'maxAge',
+          'genderEligibility', 'rules', 'isPublished', 'dateRange', 'startTime',
+          'registrationDeadline', 'location', 'state', 'entryFee', 'isPaid',
+          'eligibility', 'posterUrl', 'externalRegistrationUrl', 'useBuiltInRegistration',
+          'packageTier', 'packagePriceInr', 'paymentStatus', 'moderationStatus',
+          'isFeatured', 'isSponsored', 'razorpayOrderId', 'razorpayPaymentId',
+          'totalSpots', 'spotsLeft', 'description', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.organiserUid) &&
+        data.organiserName is string && data.organiserName.size() >= 2 && data.organiserName.size() <= 100 &&
+        (!('organiserRole' in data) || (data.organiserRole in ['athlete', 'scout', 'organiser', 'admin'])) &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        (!('discipline' in data) || (data.discipline is string && data.discipline.size() <= 80)) &&
+        (!('eventType' in data) || (data.eventType is string && data.eventType.size() <= 60)) &&
+        (!('eventFormat' in data) || (data.eventFormat in ['individual', 'team'])) &&
+        data.level in ['District', 'State', 'National', 'Combine'] &&
+        (!('ageGroup' in data) || (data.ageGroup in ['U-16', 'U-19', 'U-23', 'Senior', 'All Categories'])) &&
+        (!('minAge' in data) || (data.minAge is number && data.minAge >= 5 && data.minAge <= 95)) &&
+        (!('maxAge' in data) || (data.maxAge is number && data.maxAge >= 5 && data.maxAge <= 95)) &&
+        (!('genderEligibility' in data) || (data.genderEligibility in ['All', 'Male', 'Female'])) &&
+        (!('rules' in data) || (data.rules is string && data.rules.size() <= 800)) &&
+        (!('isPublished' in data) || data.isPublished is bool) &&
+        data.dateRange is string && data.dateRange.size() >= 3 && data.dateRange.size() <= 60 &&
+        (!('startTime' in data) || (data.startTime is string && data.startTime.size() <= 40)) &&
+        (!('registrationDeadline' in data) || (data.registrationDeadline is string && data.registrationDeadline.size() <= 60)) &&
+        data.location is string && data.location.size() >= 2 && data.location.size() <= 140 &&
+        data.state is string && data.state.size() >= 2 && data.state.size() <= 60 &&
+        data.entryFee is string && data.entryFee.size() >= 1 && data.entryFee.size() <= 40 &&
+        data.isPaid is bool &&
+        (!('eligibility' in data) || (data.eligibility is string && data.eligibility.size() <= 300)) &&
+        (!('posterUrl' in data) || (data.posterUrl is string && data.posterUrl.size() <= 180000)) &&
+        (!('externalRegistrationUrl' in data) || (data.externalRegistrationUrl is string && data.externalRegistrationUrl.size() <= 300)) &&
+        (!('useBuiltInRegistration' in data) || data.useBuiltInRegistration is bool) &&
+        data.packageTier in ['basic', 'featured', 'sponsored'] &&
+        data.packagePriceInr is number && data.packagePriceInr >= 0 && data.packagePriceInr <= 500000 &&
+        data.paymentStatus in ['NOT_REQUIRED', 'PENDING_PAYMENT', 'PAID_VERIFIED'] &&
+        data.moderationStatus in ['APPROVED', 'PENDING_APPROVAL', 'REJECTED', 'CHANGES_REQUESTED'] &&
+        data.isFeatured is bool &&
+        data.isSponsored is bool &&
+        (!('razorpayOrderId' in data) || (data.razorpayOrderId is string && data.razorpayOrderId.size() <= 80)) &&
+        (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 80)) &&
+        data.totalSpots is number && data.totalSpots > 0 && data.totalSpots <= 10000 &&
+        data.spotsLeft is number && data.spotsLeft >= 0 && data.spotsLeft <= data.totalSpots &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 600)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidEventRegistration(data) {
+      return data.keys().hasAll(['athleteUid', 'organiserUid', 'athleteName', 'sport', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['eventId', 'eventTitle', 'athleteUid', 'organiserUid', 'athleteName', 'sport', 'city', 'status', 'createdAt']) &&
+        (!('eventId' in data) || (data.eventId is string && data.eventId.size() <= 128)) &&
+        (!('eventTitle' in data) || (data.eventTitle is string && data.eventTitle.size() <= 140)) &&
+        isValidId(data.athleteUid) &&
+        isValidId(data.organiserUid) &&
+        data.athleteName is string && data.athleteName.size() >= 2 && data.athleteName.size() <= 80 &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 60)) &&
+        data.status in ['Confirmed', 'Shortlisted', 'Checked In', 'Withdrawn'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCommunityPost(data) {
+      return data.keys().hasAll([
+          'authorUid', 'authorName', 'authorRole', 'authorSport',
+          'postType', 'content', 'mediaType', 'likesCount', 'sharesCount',
+          'moderationStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'authorUid', 'authorName', 'authorRole', 'authorSport', 'authorCity',
+          'postType', 'content', 'metricHighlight', 'mediaType', 'mediaUrl',
+          'linkedAchievementTitle', 'linkedEventTitle', 'likesCount', 'sharesCount',
+          'moderationStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 80 &&
+        data.authorRole in ['athlete', 'scout', 'organiser', 'admin'] &&
+        data.authorSport is string && data.authorSport.size() >= 2 && data.authorSport.size() <= 40 &&
+        (!('authorCity' in data) || (data.authorCity is string && data.authorCity.size() <= 60)) &&
+        data.postType in ['Training Log', 'Milestone', 'Trial Update', 'Achievement Share', 'Event Participation', 'Photo Update', 'Training Video'] &&
+        data.content is string && data.content.size() >= 2 && data.content.size() <= 1200 &&
+        (!('metricHighlight' in data) || (data.metricHighlight is string && data.metricHighlight.size() <= 120)) &&
+        data.mediaType in ['none', 'image', 'video'] &&
+        (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 180000)) &&
+        (!('linkedAchievementTitle' in data) || (data.linkedAchievementTitle is string && data.linkedAchievementTitle.size() <= 120)) &&
+        (!('linkedEventTitle' in data) || (data.linkedEventTitle is string && data.linkedEventTitle.size() <= 140)) &&
+        data.likesCount is number && data.likesCount >= 0 &&
+        data.sharesCount is number && data.sharesCount >= 0 &&
+        data.moderationStatus in ['ACTIVE', 'HIDDEN_BY_ADMIN', 'UNDER_REVIEW'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPostLike(data) {
+      return data.keys().hasAll(['uid', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPostComment(data) {
+      return data.keys().hasAll(['postId', 'authorUid', 'authorName', 'authorRole', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['postId', 'authorUid', 'authorName', 'authorRole', 'text', 'createdAt']) &&
+        isValidId(data.postId) &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 80 &&
+        data.authorRole is string && data.authorRole.size() >= 2 && data.authorRole.size() <= 60 &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidContactRequest(data) {
+      return data.keys().hasAll([
+          'scoutUid', 'scoutName', 'athleteUid', 'athleteName', 'sport',
+          'purpose', 'message', 'athleteIsMinor', 'guardianConsentConfirmed',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'scoutUid', 'scoutName', 'scoutOrganisation', 'athleteUid', 'athleteName',
+          'sport', 'purpose', 'message', 'athleteIsMinor',
+          'guardianConsentConfirmed', 'guardianName', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.scoutUid) &&
+        data.scoutName is string && data.scoutName.size() >= 2 && data.scoutName.size() <= 80 &&
+        (!('scoutOrganisation' in data) || (data.scoutOrganisation is string && data.scoutOrganisation.size() <= 120)) &&
+        isValidId(data.athleteUid) &&
+        data.athleteName is string && data.athleteName.size() >= 2 && data.athleteName.size() <= 80 &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        data.purpose in ['Trial Invitation', 'Academy Evaluation', 'Scholarship Discussion'] &&
+        data.message is string && data.message.size() >= 5 && data.message.size() <= 600 &&
+        data.athleteIsMinor is bool &&
+        data.guardianConsentConfirmed is bool &&
+        (!('guardianName' in data) || (data.guardianName is string && data.guardianName.size() <= 80)) &&
+        data.status in ['PENDING_ATHLETE_CONSENT', 'ACCEPTED', 'REJECTED', 'BLOCKED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSafetyReport(data) {
+      return data.keys().hasAll(['reporterUid', 'targetType', 'targetId', 'targetLabel', 'reason', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['reporterUid', 'targetType', 'targetId', 'targetLabel', 'reason', 'details', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.reporterUid) &&
+        data.targetType in ['post', 'user', 'event'] &&
+        isValidId(data.targetId) &&
+        data.targetLabel is string && data.targetLabel.size() >= 2 && data.targetLabel.size() <= 140 &&
+        data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 100 &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 500)) &&
+        data.status in ['OPEN', 'RESOLVED', 'DISMISSED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSafetyBlock(data) {
+      return data.keys().hasAll(['blockerUid', 'blockedUid', 'blockedName', 'createdAt']) &&
+        data.keys().hasOnly(['blockerUid', 'blockedUid', 'blockedName', 'reason', 'createdAt']) &&
+        isValidId(data.blockerUid) &&
+        isValidId(data.blockedUid) &&
+        data.blockedName is string && data.blockedName.size() >= 2 && data.blockedName.size() <= 80 &&
+        (!('reason' in data) || (data.reason is string && data.reason.size() <= 200)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPackagePricingConfig(data) {
+      return data.keys().hasAll(['basicPriceInr', 'featuredPriceInr', 'sponsoredPriceInr', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['basicPriceInr', 'featuredPriceInr', 'sponsoredPriceInr', 'updatedByUid', 'updatedAt']) &&
+        data.basicPriceInr is number && data.basicPriceInr >= 0 && data.basicPriceInr <= 100000 &&
+        data.featuredPriceInr is number && data.featuredPriceInr >= 0 && data.featuredPriceInr <= 100000 &&
+        data.sponsoredPriceInr is number && data.sponsoredPriceInr >= 0 && data.sponsoredPriceInr <= 250000 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentRecord(data) {
+      return data.keys().hasAll([
+          'organiserUid', 'organiserName', 'eventId', 'eventTitle', 'packageTier',
+          'amountInr', 'currency', 'razorpayOrderId', 'razorpayPaymentId',
+          'serverVerificationSignature', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'organiserUid', 'organiserName', 'eventId', 'eventTitle', 'packageTier',
+          'amountInr', 'currency', 'razorpayOrderId', 'razorpayPaymentId',
+          'serverVerificationSignature', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.organiserUid) &&
+        data.organiserName is string && data.organiserName.size() >= 2 && data.organiserName.size() <= 100 &&
+        isValidId(data.eventId) &&
+        data.eventTitle is string && data.eventTitle.size() >= 2 && data.eventTitle.size() <= 140 &&
+        data.packageTier in ['basic', 'featured', 'sponsored'] &&
+        data.amountInr is number && data.amountInr >= 0 && data.amountInr <= 250000 &&
+        data.currency == 'INR' &&
+        data.razorpayOrderId is string && data.razorpayOrderId.size() >= 3 && data.razorpayOrderId.size() <= 80 &&
+        data.razorpayPaymentId is string && data.razorpayPaymentId.size() >= 3 && data.razorpayPaymentId.size() <= 80 &&
+        data.serverVerificationSignature is string && data.serverVerificationSignature.size() >= 8 && data.serverVerificationSignature.size() <= 160 &&
+        data.status in ['VERIFIED', 'PENDING_ADMIN_REVIEW', 'REFUNDED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVerificationRequest(data) {
+      return data.keys().hasAll(['subjectUid', 'subjectName', 'subjectRole', 'sport', 'claimTitle', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'subjectUid', 'subjectName', 'subjectRole', 'verificationPath',
+          'applicantEmail', 'applicantPhone', 'applicantPhotoUrl',
+          'designation', 'scoutingExpertiseJson', 'geographicalCoverage',
+          'authorisationLetterRef', 'supportingCredentials',
+          'organisationName', 'experienceSummary', 'professionalEvidence', 'documentUrl',
+          'privateDocumentDataUrl', 'documentAttachmentName', 'documentMimeType',
+          'sport', 'claimTitle', 'documentHash', 'aiReadinessScore', 'aiReportJson',
+          'reconsiderationNote', 'additionalDocsNote', 'adminDecisionNote',
+          'reviewedByUid', 'reviewedByEmail', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.subjectUid) &&
+        data.subjectName is string && data.subjectName.size() >= 2 && data.subjectName.size() <= 80 &&
+        data.subjectRole in ['athlete', 'scout', 'organiser'] &&
+        (!('verificationPath' in data) || (data.verificationPath in ['independent', 'organisation'])) &&
+        (!('applicantEmail' in data) || (data.applicantEmail is string && data.applicantEmail.size() <= 160)) &&
+        (!('applicantPhone' in data) || (data.applicantPhone is string && data.applicantPhone.size() <= 24)) &&
+        (!('applicantPhotoUrl' in data) || (data.applicantPhotoUrl is string && data.applicantPhotoUrl.size() <= 180000)) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 120)) &&
+        (!('scoutingExpertiseJson' in data) || (data.scoutingExpertiseJson is string && data.scoutingExpertiseJson.size() <= 1000)) &&
+        (!('geographicalCoverage' in data) || (data.geographicalCoverage is string && data.geographicalCoverage.size() <= 200)) &&
+        (!('authorisationLetterRef' in data) || (data.authorisationLetterRef is string && data.authorisationLetterRef.size() <= 200)) &&
+        (!('supportingCredentials' in data) || (data.supportingCredentials is string && data.supportingCredentials.size() <= 400)) &&
+        (!('organisationName' in data) || (data.organisationName is string && data.organisationName.size() <= 120)) &&
+        (!('experienceSummary' in data) || (data.experienceSummary is string && data.experienceSummary.size() <= 600)) &&
+        (!('professionalEvidence' in data) || (data.professionalEvidence is string && data.professionalEvidence.size() <= 600)) &&
+        (!('documentUrl' in data) || (data.documentUrl is string && data.documentUrl.size() <= 500)) &&
+        (!('privateDocumentDataUrl' in data) || (data.privateDocumentDataUrl is string && data.privateDocumentDataUrl.size() <= 180000)) &&
+        (!('documentAttachmentName' in data) || (data.documentAttachmentName is string && data.documentAttachmentName.size() <= 160)) &&
+        (!('documentMimeType' in data) || (data.documentMimeType is string && data.documentMimeType.size() <= 80)) &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        data.claimTitle is string && data.claimTitle.size() >= 2 && data.claimTitle.size() <= 140 &&
+        (!('documentHash' in data) || (data.documentHash is string && data.documentHash.size() <= 64)) &&
+        (!('aiReadinessScore' in data) || (data.aiReadinessScore is number && data.aiReadinessScore >= 0 && data.aiReadinessScore <= 100)) &&
+        (!('aiReportJson' in data) || (data.aiReportJson is string && data.aiReportJson.size() <= 16000)) &&
+        (!('reconsiderationNote' in data) || (data.reconsiderationNote is string && data.reconsiderationNote.size() <= 800)) &&
+        (!('additionalDocsNote' in data) || (data.additionalDocsNote is string && data.additionalDocsNote.size() <= 400)) &&
+        (!('adminDecisionNote' in data) || (data.adminDecisionNote is string && data.adminDecisionNote.size() <= 600)) &&
+        (!('reviewedByUid' in data) || (data.reviewedByUid is string && data.reviewedByUid.size() <= 128)) &&
+        (!('reviewedByEmail' in data) || (data.reviewedByEmail is string && data.reviewedByEmail.size() <= 160)) &&
+        data.status in ['Pending Review', 'Under Review', 'Additional Information Required', 'Approved', 'Rejected', 'Suspended', 'Needs Info', 'Flagged'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationRecord(data) {
+      return data.keys().hasAll(['recipientUid', 'title', 'description', 'read', 'createdAt']) &&
+        data.keys().hasOnly([
+          'recipientUid', 'actorUid', 'relatedId', 'title', 'description',
+          'category', 'targetRoute', 'read', 'createdAt'
+        ]) &&
+        isValidId(data.recipientUid) &&
+        (!('actorUid' in data) || isValidId(data.actorUid)) &&
+        (!('relatedId' in data) || (data.relatedId is string && data.relatedId.size() <= 128)) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+        data.description is string && data.description.size() >= 2 && data.description.size() <= 400 &&
+        (!('category' in data) || (data.category in ['achievement', 'scout', 'event', 'system', 'recognition', 'match', 'result'])) &&
+        (!('targetRoute' in data) || (data.targetRoute in ['home', 'discover', 'events', 'community', 'how-it-works', 'about', 'dashboard'])) &&
+        data.read is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLogRecord(data) {
+      return data.keys().hasAll(['actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
+        data.keys().hasOnly(['actorUid', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
+        isValidId(data.actorUid) &&
+        (!('actorEmail' in data) || (data.actorEmail is string && data.actorEmail.size() <= 160)) &&
+        data.actorRole in ['athlete', 'scout', 'organiser', 'admin'] &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
+        data.targetType in ['verification', 'user', 'event', 'post', 'settings', 'security', 'recognition', 'match', 'club'] &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 300 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSportDiscipline(data) {
+      return data.keys().hasAll(['name', 'category', 'isActive', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'name', 'category', 'description', 'unitHint', 'isActive', 'isPredefined', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        (!('id' in data) || isValidId(data.id)) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.category in ['Track', 'Jumps', 'Throws', 'Relays', 'Road & Cross-Country', 'Recognition'] &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
+        (!('unitHint' in data) || (data.unitHint is string && data.unitHint.size() <= 32)) &&
+        data.isActive is bool &&
+        (!('isPredefined' in data) || data.isPredefined is bool) &&
+        (!('createdByUid' in data) || isValidId(data.createdByUid)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidAthleteDisciplineTag(data) {
+      return data.keys().hasAll(['athleteUid', 'athleteName', 'disciplineId', 'disciplineName', 'tagLabel', 'status', 'assignedByUid', 'assignedAt']) &&
+        data.keys().hasOnly([
+          'athleteUid', 'athleteName', 'disciplineId', 'disciplineName', 'sport',
+          'tagLabel', 'rationale', 'status', 'assignedByUid', 'assignedByName',
+          'revokeReason', 'assignedAt', 'updatedAt'
+        ]) &&
+        isValidId(data.athleteUid) &&
+        data.athleteName is string && data.athleteName.size() >= 2 && data.athleteName.size() <= 80 &&
+        isValidId(data.disciplineId) &&
+        data.disciplineName is string && data.disciplineName.size() >= 2 && data.disciplineName.size() <= 80 &&
+        (!('sport' in data) || (data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40)) &&
+        data.tagLabel is string && data.tagLabel.size() >= 2 && data.tagLabel.size() <= 80 &&
+        (!('rationale' in data) || (data.rationale is string && data.rationale.size() <= 400)) &&
+        data.status in ['ACTIVE', 'REVOKED'] &&
+        isValidId(data.assignedByUid) &&
+        (!('assignedByName' in data) || (data.assignedByName is string && data.assignedByName.size() <= 80)) &&
+        (!('revokeReason' in data) || (data.revokeReason is string && data.revokeReason.size() <= 400)) &&
+        data.assignedAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidAthletePerformanceRecord(data) {
+      return data.keys().hasAll(['athleteUid', 'athleteName', 'sport', 'metricName', 'metricValue', 'unit', 'eventOrMatchName', 'achievementDate', 'status', 'verifiedByUid', 'createdAt']) &&
+        data.keys().hasOnly([
+          'athleteUid', 'athleteName', 'sport', 'disciplineName', 'metricName',
+          'metricValue', 'unit', 'eventOrMatchName', 'eventId', 'matchId',
+          'achievementDate', 'notes', 'status', 'verifiedByUid', 'verifiedByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.athleteUid) &&
+        data.athleteName is string && data.athleteName.size() >= 2 && data.athleteName.size() <= 80 &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        (!('disciplineName' in data) || (data.disciplineName is string && data.disciplineName.size() <= 80)) &&
+        data.metricName is string && data.metricName.size() >= 2 && data.metricName.size() <= 80 &&
+        data.metricValue is string && data.metricValue.size() >= 1 && data.metricValue.size() <= 40 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 32 &&
+        data.eventOrMatchName is string && data.eventOrMatchName.size() >= 2 && data.eventOrMatchName.size() <= 140 &&
+        (!('eventId' in data) || (data.eventId is string && data.eventId.size() <= 128)) &&
+        (!('matchId' in data) || (data.matchId is string && data.matchId.size() <= 128)) &&
+        data.achievementDate is string && data.achievementDate.size() <= 32 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 400)) &&
+        data.status in ['PUBLISHED', 'REVOKED'] &&
+        isValidId(data.verifiedByUid) &&
+        (!('verifiedByName' in data) || (data.verifiedByName is string && data.verifiedByName.size() <= 80)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidClubProfile(data) {
+      return data.keys().hasAll(['ownerUid', 'clubName', 'sportFocus', 'city', 'state', 'verificationStatus', 'verifiedBadge', 'createdAt']) &&
+        data.keys().hasOnly([
+          'ownerUid', 'clubName', 'sportFocus', 'city', 'state', 'registrationCode',
+          'contactEmail', 'contactPhone', 'description', 'verificationStatus',
+          'verifiedBadge', 'affiliatedAthleteIds', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.clubName is string && data.clubName.size() >= 2 && data.clubName.size() <= 120 &&
+        data.sportFocus is string && data.sportFocus.size() >= 2 && data.sportFocus.size() <= 40 &&
+        data.city is string && data.city.size() >= 2 && data.city.size() <= 60 &&
+        data.state is string && data.state.size() >= 2 && data.state.size() <= 60 &&
+        (!('registrationCode' in data) || (data.registrationCode is string && data.registrationCode.size() <= 60)) &&
+        (!('contactEmail' in data) || (data.contactEmail is string && data.contactEmail.size() <= 160)) &&
+        (!('contactPhone' in data) || (data.contactPhone is string && data.contactPhone.size() <= 24)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+        data.verificationStatus in ['PENDING_VERIFICATION', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+        data.verifiedBadge is bool &&
+        (!('affiliatedAthleteIds' in data) || (data.affiliatedAthleteIds is list && data.affiliatedAthleteIds.size() <= 100)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidTeamRecord(data) {
+      return data.keys().hasAll(['eventId', 'teamName', 'sport', 'createdByUid', 'createdAt']) &&
+        data.keys().hasOnly([
+          'eventId', 'eventTitle', 'teamName', 'sport', 'clubName',
+          'memberUids', 'memberNames', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.eventId) &&
+        (!('eventTitle' in data) || (data.eventTitle is string && data.eventTitle.size() <= 140)) &&
+        data.teamName is string && data.teamName.size() >= 2 && data.teamName.size() <= 100 &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        (!('clubName' in data) || (data.clubName is string && data.clubName.size() <= 120)) &&
+        (!('memberUids' in data) || (data.memberUids is list && data.memberUids.size() <= 30)) &&
+        (!('memberNames' in data) || (data.memberNames is list && data.memberNames.size() <= 30)) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidMatchFixture(data) {
+      return data.keys().hasAll(['eventId', 'title', 'sport', 'eventFormat', 'scheduledDate', 'venue', 'status', 'createdByUid', 'createdAt']) &&
+        data.keys().hasOnly([
+          'eventId', 'eventTitle', 'title', 'sport', 'eventFormat', 'roundLabel',
+          'scheduledDate', 'scheduledTime', 'venue', 'participantUids', 'participantNames',
+          'teamIds', 'teamNames', 'status', 'notes', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.eventId) &&
+        (!('eventTitle' in data) || (data.eventTitle is string && data.eventTitle.size() <= 140)) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        data.eventFormat in ['individual', 'team'] &&
+        (!('roundLabel' in data) || (data.roundLabel is string && data.roundLabel.size() <= 60)) &&
+        data.scheduledDate is string && data.scheduledDate.size() <= 40 &&
+        (!('scheduledTime' in data) || (data.scheduledTime is string && data.scheduledTime.size() <= 40)) &&
+        data.venue is string && data.venue.size() <= 140 &&
+        (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= 40)) &&
+        (!('participantNames' in data) || (data.participantNames is list && data.participantNames.size() <= 40)) &&
+        (!('teamIds' in data) || (data.teamIds is list && data.teamIds.size() <= 20)) &&
+        (!('teamNames' in data) || (data.teamNames is list && data.teamNames.size() <= 20)) &&
+        data.status in ['SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'] &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidMatchResultRecord(data) {
+      return data.keys().hasAll(['matchId', 'eventId', 'sport', 'eventFormat', 'entries', 'publishedByUid', 'publishedAt']) &&
+        data.keys().hasOnly([
+          'matchId', 'matchTitle', 'eventId', 'eventTitle', 'sport', 'eventFormat',
+          'entries', 'summary', 'publishedByUid', 'publishedByName', 'publishedAt', 'updatedAt'
+        ]) &&
+        isValidId(data.matchId) &&
+        (!('matchTitle' in data) || (data.matchTitle is string && data.matchTitle.size() <= 140)) &&
+        isValidId(data.eventId) &&
+        (!('eventTitle' in data) || (data.eventTitle is string && data.eventTitle.size() <= 140)) &&
+        data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 40 &&
+        data.eventFormat in ['individual', 'team'] &&
+        data.entries is list && data.entries.size() <= 40 &&
+        (!('summary' in data) || (data.summary is string && data.summary.size() <= 500)) &&
+        isValidId(data.publishedByUid) &&
+        (!('publishedByName' in data) || (data.publishedByName is string && data.publishedByName.size() <= 80)) &&
+        data.publishedAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidScoutNoteRecord(data) {
+      return data.keys().hasAll(['scoutUid', 'athleteUid', 'note', 'updatedAt']) &&
+        data.keys().hasOnly(['scoutUid', 'athleteUid', 'athleteName', 'note', 'rating', 'updatedAt']) &&
+        isValidId(data.scoutUid) &&
+        isValidId(data.athleteUid) &&
+        (!('athleteName' in data) || (data.athleteName is string && data.athleteName.size() <= 80)) &&
+        data.note is string && data.note.size() >= 1 && data.note.size() <= 1000 &&
+        (!('rating' in data) || (data.rating is number && data.rating >= 1 && data.rating <= 5)) &&
+        data.updatedAt is timestamp;
+    }
+
+    // Connection test document
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // /phoneRegistry/{phoneHash} - Unique SHA-256 mobile index preventing duplicate athlete registrations
+    match /phoneRegistry/{phoneHash} {
+      allow get: if isSignedIn() && phoneHash.matches('^[a-f0-9]{64}$');
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        phoneHash.matches('^[a-f0-9]{64}$') &&
+        !exists(/databases/$(database)/documents/phoneRegistry/$(phoneHash)) &&
+        isValidPhoneRegistryRecord(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().phoneHash == phoneHash &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && phoneHash.matches('^[a-f0-9]{64}$');
+    }
+
+    // /admins/{userId}
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(userId) && isAdmin() && isValidAdminRecord(incoming()) && incoming().uid == userId && incoming().grantedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    // /users/{userId}
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isValidId(userId) && isOwner(userId) && isValidUserAccount(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().canPublishPaidEvents == false &&
+        (
+          (incoming().role == 'athlete' && incoming().verificationStatus == 'ACTIVE') ||
+          (incoming().role in ['scout', 'organiser'] && incoming().verificationStatus == 'PENDING_VERIFICATION')
+        );
+
+      allow update: if isValidId(userId) && isValidUserAccount(incoming()) && (
+        isAdmin() || (
+          isOwner(userId) &&
+          existing().verificationStatus != 'SUSPENDED' &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          incoming().canPublishPaidEvents == existing().canPublishPaidEvents &&
+          (!('verified' in incoming()) || (('verified' in existing()) && incoming().verified == existing().verified) || incoming().verified == false) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'sport', 'city', 'state', 'ageGroup', 'isMinor', 'guardianConsentVerified',
+            'scoutingExpertise', 'achievements', 'certifications', 'geographicalCoverage', 'updatedAt'
+          ])
+        )
+      );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) && isValidId(docId) && isOwner(userId) &&
+          incoming().uid == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          (
+            (docId == 'settings' && isValidUserSettings(incoming())) ||
+            (
+              docId != 'settings' &&
+              isValidUserPrivateInfo(incoming()) &&
+              (!('phoneVerified' in incoming()) || incoming().phoneVerified == false) &&
+              incoming().createdAt == request.time
+            )
+          );
+        allow update: if isValidId(userId) && isValidId(docId) && isOwner(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          (
+            (docId == 'settings' && isValidUserSettings(incoming())) ||
+            (
+              docId != 'settings' &&
+              isValidUserPrivateInfo(incoming()) &&
+              incoming().createdAt == existing().createdAt &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'phone', 'dateOfBirth', 'gender', 'playingPosition', 'district', 'athleteCategory',
+                'organisationName', 'organiserCategory', 'designation', 'scoutingExpertiseJson',
+                'scoutingExpertise', 'achievements', 'certifications',
+                'geographicalCoverage', 'authorisationLetterRef', 'supportingCredentials',
+                'applicantPhotoUrl', 'experienceSummary', 'verificationPath',
+                'identityDocRef', 'professionalEvidence', 'organisationProof',
+                'guardianName', 'guardianContact', 'guardianConsentGiven', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+
+      match /savedEvents/{eventId} {
+        allow get: if isValidId(userId) && isValidId(eventId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(eventId) && isOwner(userId) &&
+          isValidSavedEventRecord(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().eventId == eventId &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(eventId) && isOwner(userId);
+      }
+
+      match /scoutNotes/{noteId} {
+        allow get: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isValidId(userId) && isValidId(noteId) && isOwner(userId) &&
+          (isApprovedScout() || isAdmin()) &&
+          isValidScoutNoteRecord(incoming()) &&
+          incoming().scoutUid == request.auth.uid &&
+          incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // /scoutProfiles/{scoutId}
+    match /scoutProfiles/{scoutId} {
+      allow get: if isValidId(scoutId) && (isOwner(scoutId) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isValidId(scoutId) && isOwner(scoutId) && isValidScoutProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().verificationStatus == 'PENDING_VERIFICATION' &&
+        incoming().verifiedBadge == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(scoutId) && isValidScoutProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(scoutId) &&
+          existing().verificationStatus != 'SUSPENDED' &&
+          incoming().uid == existing().uid &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          incoming().verifiedBadge == existing().verifiedBadge &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if isValidId(scoutId) && isAdmin();
+    }
+
+    // /organiserProfiles/{organiserId}
+    match /organiserProfiles/{organiserId} {
+      allow get: if isValidId(organiserId) && (isOwner(organiserId) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isValidId(organiserId) && isOwner(organiserId) && isValidOrganiserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().verificationStatus == 'PENDING_VERIFICATION' &&
+        incoming().canPublishPaidEvents == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(organiserId) && isValidOrganiserProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(organiserId) &&
+          existing().verificationStatus != 'SUSPENDED' &&
+          incoming().uid == existing().uid &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          incoming().canPublishPaidEvents == existing().canPublishPaidEvents &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if isValidId(organiserId) && isAdmin();
+    }
+
+    // /athleteProfiles/{athleteId}
+    match /athleteProfiles/{athleteId} {
+      allow get: if isValidId(athleteId) && (
+        existing().restrictedDiscovery == false ||
+        isOwner(existing().uid) ||
+        isAdmin() ||
+        isApprovedScout()
+      );
+      allow list: if resource.data.restrictedDiscovery == false || (isSignedIn() && resource.data.uid == request.auth.uid) || isBootstrappedAdmin();
+
+      allow create: if isValidId(athleteId) && isSignedIn() && isValidAthleteIdentity(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        (!('phoneVerified' in incoming()) || incoming().phoneVerified == false) &&
+        (incoming().verified == false || (incoming().verified == true && isEmailVerified())) &&
+        (!('emailVerified' in incoming()) || incoming().emailVerified == false || (incoming().emailVerified == true && isEmailVerified())) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(athleteId) && isValidAthleteIdentity(incoming()) && (
+        isAdmin() || (
+          isNotSuspended() &&
+          existing().uid == request.auth.uid &&
+          incoming().uid == existing().uid &&
+          incoming().verified == existing().verified &&
+          (!('phoneVerified' in incoming()) || incoming().phoneVerified == false) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'sport', 'category', 'discipline', 'playingPosition', 'gender', 'city', 'state',
+            'age', 'ageGroup', 'dateOfBirth', 'isMinor', 'guardianConsentApproved', 'privacyTier',
+            'photoUrl', 'club', 'availability', 'personalBest', 'bio',
+            'competitionHistoryJson', 'performanceVideosJson',
+            'restrictedDiscovery', 'updatedAt'
+          ])
+        )
+      );
+
+      allow delete: if isValidId(athleteId) && isAdmin();
+    }
+
+    // /athletes/{athleteId}
+    match /athletes/{athleteId} {
+      allow get: if isValidId(athleteId) && (
+        existing().restrictedDiscovery == false ||
+        isOwner(existing().uid) ||
+        isAdmin() ||
+        isApprovedScout()
+      );
+      allow list: if resource.data.restrictedDiscovery == false || (isSignedIn() && resource.data.uid == request.auth.uid) || isBootstrappedAdmin();
+
+      allow create: if isValidId(athleteId) && isSignedIn() && isValidAthleteIdentity(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        (!('phoneVerified' in incoming()) || incoming().phoneVerified == false) &&
+        (incoming().verified == false || (incoming().verified == true && isEmailVerified())) &&
+        (!('emailVerified' in incoming()) || incoming().emailVerified == false || (incoming().emailVerified == true && isEmailVerified())) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(athleteId) && isValidAthleteIdentity(incoming()) && (
+        isAdmin() || (
+          isNotSuspended() &&
+          existing().uid == request.auth.uid &&
+          incoming().uid == existing().uid &&
+          incoming().verified == existing().verified &&
+          (!('phoneVerified' in incoming()) || incoming().phoneVerified == false) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'sport', 'category', 'discipline', 'playingPosition', 'gender', 'city', 'state',
+            'age', 'ageGroup', 'dateOfBirth', 'isMinor', 'guardianConsentApproved', 'privacyTier',
+            'photoUrl', 'club', 'availability', 'personalBest', 'bio',
+            'competitionHistoryJson', 'performanceVideosJson',
+            'restrictedDiscovery', 'updatedAt'
+          ])
+        )
+      );
+
+      allow delete: if isValidId(athleteId) && isAdmin();
+
+      match /performanceLogs/{logId} {
+        allow get: if isValidId(athleteId) && isValidId(logId) && (
+          get(/databases/$(database)/documents/athletes/$(athleteId)).data.restrictedDiscovery == false ||
+          get(/databases/$(database)/documents/athletes/$(athleteId)).data.uid == request.auth.uid ||
+          isAdmin() ||
+          isApprovedScout()
+        );
+        allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+        allow create: if isValidId(athleteId) && isValidId(logId) && isNotSuspended() &&
+          isValidPerformanceLog(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          get(/databases/$(database)/documents/athletes/$(athleteId)).data.uid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(athleteId) && isValidId(logId) && (
+          isAdmin() ||
+          (isEmailVerified() && get(/databases/$(database)/documents/athletes/$(athleteId)).data.uid == request.auth.uid)
+        );
+      }
+
+      match /trainingLogs/{logId} {
+        allow get: if isValidId(athleteId) && isValidId(logId) && (
+          get(/databases/$(database)/documents/athletes/$(athleteId)).data.uid == request.auth.uid ||
+          isAdmin() ||
+          isApprovedScout()
+        );
+        allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+        allow create: if isValidId(athleteId) && isValidId(logId) && isNotSuspended() &&
+          isValidTrainingSessionLog(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          get(/databases/$(database)/documents/athletes/$(athleteId)).data.uid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(athleteId) && isValidId(logId) && (
+          isAdmin() ||
+          (isEmailVerified() && get(/databases/$(database)/documents/athletes/$(athleteId)).data.uid == request.auth.uid)
+        );
+      }
+
+      match /achievements/{achievementId} {
+        allow get: if isValidId(athleteId) && isValidId(achievementId) && (
+          get(/databases/$(database)/documents/athletes/$(athleteId)).data.restrictedDiscovery == false ||
+          get(/databases/$(database)/documents/athletes/$(athleteId)).data.uid == request.auth.uid ||
+          isAdmin() ||
+          isApprovedScout()
+        );
+        allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+        allow create: if isValidId(athleteId) && isValidId(achievementId) && isNotSuspended() &&
+          isValidAchievementRecord(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().verification == 'Pending Review' &&
+          incoming().createdAt == request.time &&
+          get(/databases/$(database)/documents/athletes/$(athleteId)).data.uid == request.auth.uid;
+        allow update: if isValidId(athleteId) && isValidId(achievementId) && isAdmin() &&
+          isValidAchievementRecord(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['verification']);
+        allow delete: if isValidId(athleteId) && isValidId(achievementId) && isAdmin();
+      }
+    }
+
+    // /events/{eventId}
+    match /events/{eventId} {
+      allow get: if isValidId(eventId) && (
+        (
+          resource.data.moderationStatus == 'APPROVED' &&
+          (!('isPublished' in resource.data) || resource.data.isPublished == true)
+        ) ||
+        (isSignedIn() && resource.data.organiserUid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if (
+        resource.data.moderationStatus == 'APPROVED' &&
+        resource.data.isPublished == true
+      ) || (isSignedIn() && resource.data.organiserUid == request.auth.uid) || isBootstrappedAdmin();
+
+      allow create: if isValidId(eventId) && isSignedIn() && isValidSportsEvent(incoming()) &&
+        incoming().organiserUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            (isOrganiserAccount() || isApprovedScout()) &&
+            incoming().moderationStatus == 'PENDING_APPROVAL' &&
+            (!('isPublished' in incoming()) || incoming().isPublished == false) &&
+            incoming().isFeatured == false &&
+            incoming().isSponsored == false &&
+            (
+              (
+                incoming().packageTier == 'basic' &&
+                incoming().packagePriceInr == 0 &&
+                incoming().paymentStatus == 'NOT_REQUIRED' &&
+                !incoming().isPaid
+              ) ||
+              (isPaidOrganiserApproved())
+            )
+          )
+        );
+
+      allow update: if isValidId(eventId) && (
+        (
+          isAdmin() &&
+          incoming().moderationStatus in ['APPROVED', 'PENDING_APPROVAL', 'REJECTED', 'CHANGES_REQUESTED'] &&
+          (!('isPublished' in incoming()) || incoming().isPublished is bool) &&
+          incoming().isFeatured is bool &&
+          incoming().isSponsored is bool
+        ) || (
+          isValidSportsEvent(incoming()) &&
+          (isOrganiserAccount() || isApprovedScout()) &&
+          existing().organiserUid == request.auth.uid &&
+          incoming().organiserUid == existing().organiserUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().isFeatured == existing().isFeatured &&
+          incoming().isSponsored == existing().isSponsored &&
+          incoming().moderationStatus == existing().moderationStatus &&
+          (
+            incoming().paymentStatus == existing().paymentStatus ||
+            isPaidOrganiserApproved()
+          ) &&
+          (
+            incoming().paymentStatus != 'PAID_VERIFIED' ||
+            (
+              'razorpayOrderId' in incoming() && incoming().razorpayOrderId.size() >= 3 &&
+              'razorpayPaymentId' in incoming() && incoming().razorpayPaymentId.size() >= 3
+            )
+          ) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'sport', 'discipline', 'eventType', 'eventFormat', 'level', 'ageGroup',
+            'minAge', 'maxAge', 'genderEligibility', 'rules', 'dateRange',
+            'startTime', 'registrationDeadline', 'location', 'state', 'eligibility',
+            'posterUrl', 'externalRegistrationUrl', 'useBuiltInRegistration',
+            'description', 'spotsLeft', 'paymentStatus', 'razorpayOrderId',
+            'razorpayPaymentId', 'updatedAt'
+          ])
+        )
+      );
+
+      allow delete: if isValidId(eventId) && isAdmin();
+
+      match /registrations/{registrationId} {
+        allow get: if isValidId(eventId) && isValidId(registrationId) && (
+          isOwner(existing().athleteUid) ||
+          get(/databases/$(database)/documents/events/$(eventId)).data.organiserUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow list: if isSignedIn() && (
+          resource.data.athleteUid == request.auth.uid ||
+          resource.data.organiserUid == request.auth.uid ||
+          isBootstrappedAdmin()
+        );
+        allow create: if isValidId(eventId) && isValidId(registrationId) && isNotSuspended() &&
+          isValidEventRegistration(incoming()) &&
+          incoming().athleteUid == request.auth.uid &&
+          incoming().status == 'Confirmed' &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/events/$(eventId)) &&
+          incoming().organiserUid == get(/databases/$(database)/documents/events/$(eventId)).data.organiserUid;
+        allow update: if isValidId(eventId) && isValidId(registrationId) && isValidEventRegistration(incoming()) && (
+          isAdmin() || (
+            isNotSuspended() &&
+            get(/databases/$(database)/documents/events/$(eventId)).data.organiserUid == request.auth.uid &&
+            incoming().athleteUid == existing().athleteUid &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status'])
+          )
+        );
+        allow delete: if isValidId(eventId) && isValidId(registrationId) && (
+          isOwner(existing().athleteUid) || isAdmin()
+        );
+      }
+    }
+
+    // /eventRegistrations/{registrationId}
+    match /eventRegistrations/{registrationId} {
+      allow get: if isValidId(registrationId) && (
+        isOwner(existing().athleteUid) ||
+        isOwner(existing().organiserUid) ||
+        isAdmin()
+      );
+      allow list: if isBootstrappedAdmin() || (
+        isSignedIn() && (
+          resource.data.athleteUid == request.auth.uid ||
+          resource.data.organiserUid == request.auth.uid
+        )
+      );
+      allow create: if isValidId(registrationId) && isNotSuspended() &&
+        isValidEventRegistration(incoming()) &&
+        incoming().athleteUid == request.auth.uid &&
+        incoming().status == 'Confirmed' &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(registrationId) && isValidEventRegistration(incoming()) && (
+        isAdmin() || (
+          isNotSuspended() &&
+          existing().organiserUid == request.auth.uid &&
+          incoming().athleteUid == existing().athleteUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status'])
+        )
+      );
+      allow delete: if isValidId(registrationId) && (isOwner(existing().athleteUid) || isAdmin());
+    }
+
+    // /posts/{postId}
+    match /posts/{postId} {
+      allow get: if isValidId(postId);
+      allow list: if resource.data.moderationStatus == 'ACTIVE' || (isSignedIn() && resource.data.authorUid == request.auth.uid) || isBootstrappedAdmin();
+
+      allow create: if isValidId(postId) && isAuthorisedPoster() && isValidCommunityPost(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().likesCount == 0 &&
+        incoming().sharesCount == 0 &&
+        incoming().moderationStatus == 'ACTIVE' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(postId) && isValidCommunityPost(incoming()) && (
+        isAdmin() || (
+          isNotSuspended() &&
+          existing().authorUid == request.auth.uid &&
+          incoming().authorUid == existing().authorUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().moderationStatus == existing().moderationStatus &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'postType', 'authorSport', 'content', 'metricHighlight',
+            'mediaType', 'mediaUrl', 'linkedAchievementTitle', 'linkedEventTitle', 'updatedAt'
+          ])
+        ) || (
+          isNotSuspended() &&
+          incoming().authorUid == existing().authorUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) &&
+          (
+            (incoming().likesCount == existing().likesCount + 1 && existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))) ||
+            (incoming().likesCount == existing().likesCount - 1 && !existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid)))
+          )
+        ) || (
+          isNotSuspended() &&
+          incoming().authorUid == existing().authorUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['sharesCount']) &&
+          incoming().sharesCount == existing().sharesCount + 1
+        )
+      );
+
+      allow delete: if isValidId(postId) && (isOwner(existing().authorUid) || isAdmin());
+
+      match /likes/{userId} {
+        allow get: if isValidId(postId) && isValidId(userId) && isSignedIn();
+        allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+        allow create: if isValidId(postId) && isValidId(userId) && isNotSuspended() &&
+          isOwner(userId) &&
+          isValidPostLike(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/posts/$(postId));
+        allow update: if false;
+        allow delete: if isValidId(postId) && isValidId(userId) && isOwner(userId);
+      }
+
+      match /comments/{commentId} {
+        allow get: if isValidId(postId) && isValidId(commentId);
+        allow list: if resource.data.postId == postId;
+        allow create: if isValidId(postId) && isValidId(commentId) && isNotSuspended() &&
+          isValidPostComment(incoming()) &&
+          incoming().authorUid == request.auth.uid &&
+          incoming().postId == postId &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/posts/$(postId));
+        allow update: if false;
+        allow delete: if isValidId(postId) && isValidId(commentId) && (isOwner(existing().authorUid) || isAdmin());
+      }
+    }
+
+    // /comments/{commentId}
+    match /comments/{commentId} {
+      allow get: if isValidId(commentId);
+      allow list: if resource.data.postId is string;
+      allow create: if isValidId(commentId) && isNotSuspended() &&
+        isValidPostComment(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(commentId) && (isOwner(existing().authorUid) || isAdmin());
+    }
+
+    // /contactRequests/{requestId}
+    match /contactRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isOwner(existing().scoutUid) ||
+        isOwner(existing().athleteUid) ||
+        isAdmin()
+      );
+      allow list: if isBootstrappedAdmin() || (
+        isSignedIn() && (
+          resource.data.scoutUid == request.auth.uid ||
+          resource.data.athleteUid == request.auth.uid
+        )
+      );
+
+      allow create: if isValidId(requestId) && isApprovedScout() &&
+        isValidContactRequest(incoming()) &&
+        incoming().scoutUid == request.auth.uid &&
+        incoming().status == 'PENDING_ATHLETE_CONSENT' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(requestId) && isValidContactRequest(incoming()) && (
+        isAdmin() || (
+          isNotSuspended() &&
+          existing().athleteUid == request.auth.uid &&
+          incoming().scoutUid == existing().scoutUid &&
+          incoming().athleteUid == existing().athleteUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'guardianConsentConfirmed', 'guardianName', 'updatedAt']) &&
+          (
+            incoming().status != 'ACCEPTED' ||
+            existing().athleteIsMinor == false ||
+            incoming().guardianConsentConfirmed == true
+          )
+        )
+      );
+
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // /safetyReports/{reportId}
+    match /safetyReports/{reportId} {
+      allow get: if isValidId(reportId) && (isOwner(existing().reporterUid) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.reporterUid == request.auth.uid);
+
+      allow create: if isValidId(reportId) && isNotSuspended() &&
+        isValidSafetyReport(incoming()) &&
+        incoming().reporterUid == request.auth.uid &&
+        incoming().status == 'OPEN' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(reportId) && isAdmin() &&
+        isValidSafetyReport(incoming()) &&
+        incoming().reporterUid == existing().reporterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isValidId(reportId) && isAdmin();
+    }
+
+    // /reports/{reportId}
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && (isOwner(existing().reporterUid) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.reporterUid == request.auth.uid);
+
+      allow create: if isValidId(reportId) && isNotSuspended() &&
+        isValidSafetyReport(incoming()) &&
+        incoming().reporterUid == request.auth.uid &&
+        incoming().status == 'OPEN' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(reportId) && isAdmin() &&
+        isValidSafetyReport(incoming()) &&
+        incoming().reporterUid == existing().reporterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isValidId(reportId) && isAdmin();
+    }
+
+    // /safetyBlocks/{blockId}
+    match /safetyBlocks/{blockId} {
+      allow get: if isValidId(blockId) && (isOwner(existing().blockerUid) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.blockerUid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(blockId) && isNotSuspended() &&
+        isValidSafetyBlock(incoming()) &&
+        incoming().blockerUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(blockId) && (isOwner(existing().blockerUid) || isAdmin());
+    }
+
+    // /packages/{packageConfigId}
+    match /packages/{packageConfigId} {
+      allow get: if isValidId(packageConfigId);
+      allow list: if resource.data.basicPriceInr >= 0;
+      allow create, update: if isValidId(packageConfigId) && isAdmin() &&
+        isValidPackagePricingConfig(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(packageConfigId) && isAdmin();
+    }
+
+    // /payments/{paymentId}
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (isOwner(existing().organiserUid) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.organiserUid == request.auth.uid);
+
+      allow create: if isValidId(paymentId) && isPaidOrganiserApproved() &&
+        isValidPaymentRecord(incoming()) &&
+        incoming().organiserUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(paymentId) && isAdmin() &&
+        isValidPaymentRecord(incoming()) &&
+        incoming().organiserUid == existing().organiserUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    // /verifications/{verificationId}
+    match /verifications/{verificationId} {
+      allow get: if isValidId(verificationId) && (isOwner(existing().subjectUid) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.subjectUid == request.auth.uid);
+      allow create: if isValidId(verificationId) && isSignedIn() &&
+        isValidVerificationRequest(incoming()) &&
+        incoming().subjectUid == request.auth.uid &&
+        incoming().status == 'Pending Review' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(verificationId) && isValidVerificationRequest(incoming()) && (
+        (
+          isAdmin() &&
+          incoming().subjectUid == existing().subjectUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminDecisionNote', 'reviewedByUid', 'reviewedByEmail', 'updatedAt'])
+        ) || (
+          isOwner(existing().subjectUid) &&
+          existing().status in ['Pending Review', 'Under Review', 'Additional Information Required', 'Flagged', 'Needs Info'] &&
+          incoming().subjectUid == existing().subjectUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().status == 'Pending Review' &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'documentHash', 'documentUrl', 'privateDocumentDataUrl', 'documentAttachmentName', 'documentMimeType',
+            'authorisationLetterRef', 'supportingCredentials', 'aiReadinessScore', 'aiReportJson',
+            'reconsiderationNote', 'additionalDocsNote', 'professionalEvidence',
+            'status', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isValidId(verificationId) && isAdmin();
+    }
+
+    // /verificationRequests/{verificationId}
+    match /verificationRequests/{verificationId} {
+      allow get: if isValidId(verificationId) && (isOwner(existing().subjectUid) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.subjectUid == request.auth.uid);
+      allow create: if isValidId(verificationId) && isSignedIn() &&
+        isValidVerificationRequest(incoming()) &&
+        incoming().subjectUid == request.auth.uid &&
+        incoming().status == 'Pending Review' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(verificationId) && isValidVerificationRequest(incoming()) && (
+        (
+          isAdmin() &&
+          incoming().subjectUid == existing().subjectUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminDecisionNote', 'reviewedByUid', 'reviewedByEmail', 'updatedAt'])
+        ) || (
+          isOwner(existing().subjectUid) &&
+          existing().status in ['Pending Review', 'Under Review', 'Additional Information Required', 'Flagged', 'Needs Info'] &&
+          incoming().subjectUid == existing().subjectUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().status == 'Pending Review' &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'documentHash', 'documentUrl', 'privateDocumentDataUrl', 'documentAttachmentName', 'documentMimeType',
+            'authorisationLetterRef', 'supportingCredentials', 'aiReadinessScore', 'aiReportJson',
+            'reconsiderationNote', 'additionalDocsNote', 'professionalEvidence',
+            'status', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isValidId(verificationId) && isAdmin();
+    }
+
+    // /verification_requests/{requestId} - Zero-Storage Verify-and-Discard lightweight JSON reports (~1 KB)
+    match /verification_requests/{requestId} {
+      allow get: if isValidId(requestId) && (isOwner(existing().subjectUid) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.subjectUid == request.auth.uid);
+      allow create: if isValidId(requestId) && isSignedIn() &&
+        isValidZeroStorageVerificationReport(incoming()) &&
+        incoming().subjectUid == request.auth.uid &&
+        incoming().status in ['READY_FOR_ADMIN_CHECK', 'FLAGGED_FOR_ADMIN_REVIEW', 'pending'] &&
+        incoming().submittedAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId) && isValidZeroStorageVerificationReport(incoming()) && (
+        (
+          isAdmin() &&
+          incoming().subjectUid == existing().subjectUid &&
+          incoming().submittedAt == existing().submittedAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminDecisionNote', 'reviewedByUid', 'reviewedAt', 'updatedAt'])
+        ) || (
+          isOwner(existing().subjectUid) &&
+          existing().status in ['READY_FOR_ADMIN_CHECK', 'FLAGGED_FOR_ADMIN_REVIEW', 'pending', 'UNDER_REVIEW', 'ADDITIONAL_INFO_REQUIRED', 'REJECTED'] &&
+          incoming().subjectUid == existing().subjectUid &&
+          incoming().submittedAt == existing().submittedAt &&
+          incoming().status in ['READY_FOR_ADMIN_CHECK', 'FLAGGED_FOR_ADMIN_REVIEW', 'pending'] &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'applicantName', 'status', 'verificationPath', 'sportSpecialisation',
+            'organisationName', 'location', 'designation', 'identityDocRef',
+            'authorisationLetterRef', 'scoutingExpertise', 'achievements',
+            'certifications', 'geographicalCoverage', 'supportingCredentials',
+            'experienceSummary', 'professionalEvidence', 'extractedDetails',
+            'consistencyChecks', 'suspiciousFlags', 'zeroStorageConfirmed',
+            'rawFileBytesStored', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // /notifications/{notificationId}
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (isOwner(existing().recipientUid) || isAdmin());
+      allow list: if isSignedIn() && resource.data.recipientUid == request.auth.uid;
+      allow create: if isValidId(notificationId) && isSignedIn() &&
+        isValidNotificationRecord(incoming()) &&
+        (incoming().recipientUid == request.auth.uid || isAdmin()) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(notificationId) && isOwner(existing().recipientUid) &&
+        isValidNotificationRecord(incoming()) &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isValidId(notificationId) && (isOwner(existing().recipientUid) || isAdmin());
+    }
+
+    // /disciplines/{disciplineId}
+    match /disciplines/{disciplineId} {
+      allow get: if isValidId(disciplineId);
+      allow list: if resource.data.name is string;
+      allow create, update: if isValidId(disciplineId) && isAdmin() &&
+        isValidSportDiscipline(incoming()) &&
+        incoming().createdAt is timestamp;
+      allow delete: if isValidId(disciplineId) && isAdmin();
+    }
+
+    // /athleteDisciplineTags/{tagId}
+    match /athleteDisciplineTags/{tagId} {
+      allow get: if isValidId(tagId);
+      allow list: if isSignedIn() || resource.data.status == 'ACTIVE';
+      allow create: if isValidId(tagId) && isAdmin() &&
+        isValidAthleteDisciplineTag(incoming()) &&
+        incoming().assignedByUid == request.auth.uid &&
+        incoming().assignedAt == request.time;
+      allow update: if isValidId(tagId) && isAdmin() &&
+        isValidAthleteDisciplineTag(incoming()) &&
+        incoming().athleteUid == existing().athleteUid &&
+        incoming().assignedAt == existing().assignedAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(tagId) && isAdmin();
+    }
+
+    // /athletePerformanceRecords/{recordId}
+    match /athletePerformanceRecords/{recordId} {
+      allow get: if isValidId(recordId);
+      allow list: if isSignedIn() || resource.data.status == 'PUBLISHED';
+      allow create: if isValidId(recordId) && isAdmin() &&
+        isValidAthletePerformanceRecord(incoming()) &&
+        incoming().verifiedByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(recordId) && isAdmin() &&
+        isValidAthletePerformanceRecord(incoming()) &&
+        incoming().athleteUid == existing().athleteUid &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(recordId) && isAdmin();
+    }
+
+    // /clubs/{clubId}
+    match /clubs/{clubId} {
+      allow get: if isValidId(clubId);
+      allow list: if resource.data.verificationStatus == 'APPROVED' || (isSignedIn() && resource.data.ownerUid == request.auth.uid) || isBootstrappedAdmin();
+      allow create: if isValidId(clubId) && isNotSuspended() &&
+        isValidClubProfile(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        (isAdmin() || (incoming().verificationStatus == 'PENDING_VERIFICATION' && incoming().verifiedBadge == false)) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(clubId) && isValidClubProfile(incoming()) && (
+        isAdmin() || (
+          isNotSuspended() &&
+          existing().ownerUid == request.auth.uid &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          incoming().verifiedBadge == existing().verifiedBadge &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time
+        )
+      );
+      allow delete: if isValidId(clubId) && isAdmin();
+    }
+
+    // /teams/{teamId}
+    match /teams/{teamId} {
+      allow get: if isValidId(teamId);
+      allow list: if isSignedIn() && (resource.data.eventId is string || isBootstrappedAdmin());
+      allow create: if isValidId(teamId) && isNotSuspended() &&
+        isValidTeamRecord(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(teamId) && isValidTeamRecord(incoming()) && (
+        isAdmin() || (
+          isNotSuspended() &&
+          existing().createdByUid == request.auth.uid &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time
+        )
+      );
+      allow delete: if isValidId(teamId) && (isOwner(existing().createdByUid) || isAdmin());
+    }
+
+    // /matches/{matchId}
+    match /matches/{matchId} {
+      allow get: if isValidId(matchId);
+      allow list: if resource.data.eventId is string;
+      allow create: if isValidId(matchId) && isAdmin() &&
+        isValidMatchFixture(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(matchId) && isAdmin() &&
+        isValidMatchFixture(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(matchId) && isAdmin();
+    }
+
+    // /matchResults/{resultId}
+    match /matchResults/{resultId} {
+      allow get: if isValidId(resultId);
+      allow list: if resource.data.matchId is string;
+      allow create: if isValidId(resultId) && isAdmin() &&
+        isValidMatchResultRecord(incoming()) &&
+        incoming().publishedByUid == request.auth.uid &&
+        incoming().publishedAt == request.time;
+      allow update: if isValidId(resultId) && isAdmin() &&
+        isValidMatchResultRecord(incoming()) &&
+        incoming().publishedByUid == existing().publishedByUid &&
+        incoming().publishedAt == existing().publishedAt;
+      allow delete: if isValidId(resultId) && isAdmin();
+    }
+
+    // /auditLogs/{logId} - Immutable security and admin audit trail
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && (isAdmin() || isOwner(existing().actorUid));
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.actorUid == request.auth.uid);
+      allow create: if isValidId(logId) && isSignedIn() &&
+        isValidAuditLogRecord(incoming()) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
